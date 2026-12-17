@@ -210,6 +210,374 @@ def save_album_play_stats(stats: dict) -> None:
         pass
 
 
+import re as _re
+
+def _normalize_dedup_key(artist: str, title: str, stem: str = "") -> tuple[str, str]:
+    """Normalizuje wykonawcę i tytuł do wykrywania duplikatów po autotagowaniu."""
+    a = (artist or "").lower().strip()
+    t = (title or stem or "").lower().strip()
+    a = _re.sub(r"\s+", " ", a)
+    t = _re.sub(r"\s*\((?:official|audio|video|lyrics|remaster(?:ed)?|live|hd|hq).*?\)", "", t)
+    t = _re.sub(r"\s*\[(?:official|audio|video|lyrics|remaster(?:ed)?|live|hd|hq).*?\]", "", t)
+    t = _re.sub(r"[^\w\s]", "", t)
+    a = _re.sub(r"[^\w\s]", "", a)
+    t = _re.sub(r"\s+", " ", t).strip()
+    a = _re.sub(r"\s+", " ", a).strip()
+    return (a, t)
+
+
+def _file_quality_score(path: Path) -> tuple[int, int]:
+    """Wyższy wynik = lepsza kopia (FLAC > MP3, a przy tym samym formacie większy plik)."""
+    ext_rank = {".flac": 2, ".mp3": 1}.get(path.suffix.lower(), 0)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0
+    return (ext_rank, size)
+
+
+def remove_duplicate_audio_files(audio_files: list[Path]) -> int:
+    """Usuwa duplikaty utworów na podstawie znormalizowanych tagów/nazw. Zwraca liczbę usuniętych plików."""
+    seen: dict[tuple[str, str], Path] = {}
+    removed = 0
+
+    # Najpierw przetwarzamy najlepsze pliki, aby zachować najwyższą jakość
+    ordered_files = sorted(audio_files, key=_file_quality_score, reverse=True)
+
+    for file_path in ordered_files:
+        if not file_path.exists():
+            continue
+        tags = read_audio_tags(file_path)
+        key = _normalize_dedup_key(tags.get("artist", ""), tags.get("title", ""), file_path.stem)
+        if not key[1]:
+            continue
+
+        if key not in seen:
+            seen[key] = file_path
+        else:
+            keeper = seen[key]
+            # Nie usuwaj jeśli z jakiegoś powodu wskazuje ten sam plik
+            if keeper.resolve() == file_path.resolve():
+                continue
+            try:
+                file_path.unlink()
+                removed += 1
+            except OSError:
+                pass
+
+    return removed
+
+
+def _sanitize_folder_name(name: str) -> str:
+    """Czyści nazwę folderu ze znaków niedozwolonych w systemie plików."""
+    cleaned = _re.sub(r'[<>:"/\\|?*]+', "_", (name or "").strip())
+    cleaned = _re.sub(r"\s+", " ", cleaned).strip(" .")
+    return cleaned or "Unsorted"
+
+
+def organize_music_and_lrc_files(music_dir: Path) -> int:
+    """Porządkuje piosenki, pliki .lrc/.cue/.log/.m3u/.m3u8 oraz okładki (.jpg/.jpeg/.png/.webp) w folderach."""
+    if not music_dir.exists() or not music_dir.is_dir():
+        return 0
+
+    moved_count = 0
+    audio_exts = {".mp3", ".flac", ".wma", ".ogg", ".opus", ".m4a", ".aac", ".wav"}
+    sidecar_exts = {".lrc", ".cue", ".log", ".m3u", ".m3u8", ".txt"}
+    image_exts = {".jpg", ".jpeg", ".png", ".webp"}
+    skip_dirs = {"Covers", "Unsorted"}
+
+    def _safe_move(src: Path, dst: Path) -> bool:
+        if not src.exists() or not src.is_file():
+            return False
+        try:
+            if src.resolve() == dst.resolve():
+                return False
+        except OSError:
+            pass
+        if dst.exists():
+            # Jeśli plik o tej nazwie już istnieje w celu, nadaj unikalną nazwę zamiast pomijać lub nadpisywać
+            stem, suf = dst.stem, dst.suffix
+            idx = 1
+            while True:
+                cand = dst.with_name(f"{stem} ({idx}){suf}")
+                if not cand.exists():
+                    dst = cand
+                    break
+                idx += 1
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+            return True
+        except OSError:
+            return False
+
+    # 1. Przenosimy luzem leżące pliki audio do folderów wg tagu album / artist / Unsorted
+    loose_audio = [
+        f for f in music_dir.iterdir()
+        if f.is_file() and f.suffix.lower() in audio_exts
+    ]
+
+    for audio_file in loose_audio:
+        if not audio_file.exists():
+            continue
+        tags = read_audio_tags(audio_file) if "read_audio_tags" in globals() else {}
+        folder_label = (
+            (tags.get("album") or "").strip()
+            or (tags.get("artist") or "").strip()
+            or "Unsorted"
+        )
+        target_dir = music_dir / _sanitize_folder_name(folder_label)
+        if _safe_move(audio_file, target_dir / audio_file.name):
+            moved_count += 1
+
+        for ext in (".lrc", ".cue"):
+            for cand in (audio_file.with_suffix(ext), music_dir / f"{audio_file.stem}{ext}"):
+                if cand.exists() and cand.is_file():
+                    if _safe_move(cand, target_dir / cand.name):
+                        moved_count += 1
+
+    # 2. Dopasowujemy pozostałe luzem pliki .lrc / .cue / .log / .m3u / .m3u8 / .txt
+    all_tracks = [
+        f for f in music_dir.rglob("*")
+        if f.is_file() and f.suffix.lower() in audio_exts and f.parent != music_dir
+    ]
+    stem_to_dirs: dict[str, list[Path]] = {}
+    for tr in all_tracks:
+        stem_to_dirs.setdefault(tr.stem.lower(), []).append(tr.parent)
+
+    subdirs = [d for d in music_dir.iterdir() if d.is_dir() and d.name not in skip_dirs]
+
+    loose_sidecars = [
+        f for f in music_dir.iterdir()
+        if f.is_file() and f.suffix.lower() in sidecar_exts
+    ]
+    for sc in loose_sidecars:
+        target_dirs = stem_to_dirs.get(sc.stem.lower(), [])
+        if not target_dirs:
+            for sub in subdirs:
+                if sub.name.lower() in sc.stem.lower():
+                    target_dirs = [sub]
+                    break
+        if target_dirs:
+            if _safe_move(sc, target_dirs[0] / sc.name):
+                moved_count += 1
+
+    # 3. Porządkujemy luźne okładki (.jpg/.jpeg/.png/.webp):
+    # Najpierw szukamy podfolderu pasującego do nazwy pliku; jeśli brak, wrzucamy do folderu bez okładki albo do music_dir / "Covers"
+    loose_images = [
+        f for f in music_dir.iterdir()
+        if f.is_file() and f.suffix.lower() in image_exts
+    ]
+    if loose_images:
+        dirs_without_cover = [
+            d for d in subdirs
+            if not any(x.is_file() and x.suffix.lower() in image_exts for x in d.iterdir())
+        ]
+        for img in loose_images:
+            matched_dir = None
+            img_low = img.stem.lower()
+            for sub in subdirs:
+                sub_low = sub.name.lower()
+                if len(sub_low) >= 3 and (sub_low in img_low or img_low in sub_low):
+                    matched_dir = sub
+                    break
+            if matched_dir is None and dirs_without_cover:
+                matched_dir = dirs_without_cover.pop(0)
+            if matched_dir is None:
+                matched_dir = music_dir / "Covers"
+
+            if _safe_move(img, matched_dir / img.name):
+                moved_count += 1
+
+    return moved_count
+
+def _order_playlists_user_first(playlists: dict, user_playlists: set[str] | list[str] | None = None) -> dict:
+    """Układa słownik playlist tak, aby własne foldery/playlisty użytkownika były na samej górze (tuż po All Songs)."""
+    user_list = list(dict.fromkeys(user_playlists or []))
+    user_set = set(user_list)
+    ordered: dict = {}
+
+    all_songs_key = "All Songs" if "All Songs" in playlists else (ALL_SONGS_PLAYLIST if "ALL_SONGS_PLAYLIST" in globals() and ALL_SONGS_PLAYLIST in playlists else None)
+    if all_songs_key is not None:
+        ordered[all_songs_key] = playlists[all_songs_key]
+
+    # Najpierw własne foldery/playlisty użytkownika w kolejności ich dodania
+    for name in user_list:
+        if name in playlists and name != all_songs_key:
+            ordered[name] = playlists[name]
+
+    # Następnie pozostałe foldery/playlisty
+    for name, items in playlists.items():
+        if name not in ordered:
+            ordered[name] = items
+
+    return ordered
+
+
+import json as _json
+
+SETTINGS_PATH = Path.home() / ".config" / "termusic" / "settings.json"
+
+DEFAULT_SETTINGS: dict = {
+    "bg_color": "#000000",
+    "accent_color": "#6f4b46",
+    "borderless_ui": False,
+    "compact_mode": False,
+    "start_in_surprise_mode": False,
+    "default_playlist": "All Songs",
+    "default_volume": 80,
+    "volume_step": 5,
+    "seek_step_seconds": 5,
+    "default_bottom_view": "spectrum",
+    "auto_organize_on_scan": True,
+    "auto_dedup_on_tag": True,
+    "unsorted_folder_name": "Unsorted",
+    "covers_folder_name": "Covers",
+    "deezer_delay_sec": 0.25,
+    "show_technical_info": True,
+    "key_settings": "ctrl+s",
+    "key_autotag": "s",
+    "key_search": "/",
+    "key_add": "a",
+    "key_delete": "d",
+    "key_toggle_bottom": "ctrl+l",
+    "key_vol_down": "{",
+    "key_vol_up": "}",
+    "key_pause": "space",
+}
+
+
+from datetime import datetime as _dt
+
+STATS_PATH = Path.home() / ".config" / "termusic" / "listening_stats.json"
+
+
+def load_listening_stats() -> dict[str, float]:
+    """Wczytuje statystyki słuchania w sekundach dla poszczególnych lat (np. {'2026': 1234.5})."""
+    try:
+        if STATS_PATH.exists():
+            data = _json.loads(STATS_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                cleaned: dict[str, float] = {}
+                for yr, secs in data.items():
+                    try:
+                        cleaned[str(yr)] = max(0.0, float(secs))
+                    except Exception:
+                        pass
+                return cleaned
+    except Exception:
+        pass
+    return {}
+
+
+def save_listening_stats(stats: dict[str, float]) -> None:
+    """Zapisuje roczne statystyki słuchania do ~/.config/termusic/listening_stats.json."""
+    try:
+        STATS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        payload = {str(k): round(max(0.0, float(v)), 2) for k, v in sorted(stats.items())}
+        STATS_PATH.write_text(_json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def render_yearly_minutes_block(stats: dict | None = None, fallback_seconds: float = 0.0) -> str:
+    """Buduje listę odsłuchanych minut na rok w stylu Wrapped: '2026 - 1580 min', '2027 - 0 min'."""
+    from datetime import datetime as _dt
+
+    cur_year = str(_dt.now().year)
+    merged: dict[str, float] = {}
+
+    if isinstance(stats, dict):
+        for yr, val in stats.items():
+            yr_s = str(yr).strip()
+            if yr_s.isdigit():
+                try:
+                    merged[yr_s] = max(0.0, float(val))
+                except Exception:
+                    pass
+
+    if cur_year not in merged:
+        merged[cur_year] = max(0.0, float(fallback_seconds or 0.0))
+
+    lines = ["Yearly listening:"]
+    for yr in sorted(merged.keys()):
+        mins = int(round(merged[yr] / 60.0))
+        lines.append(f"  {yr} - {mins} min")
+    return "\n".join(lines)
+
+
+def format_yearly_wrapped_lines(stats: dict[str, float]) -> list[str]:
+    """Zwraca listę linii w stylu Wrapped: '2026 - 142 min' (z uwzględnieniem bieżącego roku)."""
+    current_year = str(_dt.now().year)
+    merged = dict(stats or {})
+    if current_year not in merged:
+        merged[current_year] = 0.0
+    lines: list[str] = []
+    for yr in sorted(merged.keys()):
+        mins = int(round(max(0.0, float(merged[yr])) / 60.0))
+        lines.append(f"{yr} - {mins} min")
+    return lines
+
+
+import random as _random
+
+
+def spotify_like_shuffle(songs: list[dict]) -> list[dict]:
+    """Rozprasza utwory po grupach (artysta/album/folder) z losowym jitterem — w stylu algorytmu Spotify."""
+    if len(songs) <= 1:
+        return list(songs)
+
+    groups: dict[str, list[dict]] = {}
+    for s in songs:
+        key = (
+            str(s.get("artist") or "").strip()
+            or str(s.get("album") or "").strip()
+            or str(Path(str(s.get("path", ""))).parent.name).strip()
+            or "Unknown"
+        ).lower()
+        groups.setdefault(key, []).append(s)
+
+    scored: list[tuple[float, dict]] = []
+    for _, bucket in groups.items():
+        items = list(bucket)
+        _random.shuffle(items)
+        n = len(items)
+        offset = _random.random()
+        for idx, item in enumerate(items):
+            # Równomierne rozłożenie pozycji w obrębie grupy + lekki losowy jitter
+            jitter = (_random.random() - 0.1) * 0.2
+            pos = ((offset + idx + jitter) / max(1, n))
+            scored.append((pos, item))
+
+    scored.sort(key=lambda pair: pair[0])
+    return [item for _, item in scored]
+
+
+def load_termusic_settings() -> dict:
+    """Wczytuje ustawienia użytkownika z ~/.config/termusic/settings.json."""
+    merged = dict(DEFAULT_SETTINGS)
+    try:
+        if SETTINGS_PATH.exists():
+            data = _json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if k in merged:
+                        merged[k] = v
+    except Exception:
+        pass
+    return merged
+
+
+def save_termusic_settings(settings: dict) -> None:
+    """Zapisuje ustawienia użytkownika do ~/.config/termusic/settings.json."""
+    try:
+        SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        payload = {k: settings.get(k, v) for k, v in DEFAULT_SETTINGS.items()}
+        SETTINGS_PATH.write_text(_json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def read_audio_tags(song_path: Path) -> dict:
     """Odczytuje tagi (title, artist, album) z MP3 oraz FLAC."""
     try:
@@ -415,6 +783,377 @@ class DeleteConfirmModal(ModalScreen[bool]):
         elif event.button.id == "btn-no": self.dismiss(False)
 
 
+
+from textual.screen import ModalScreen
+from textual.containers import Vertical, Horizontal, Grid
+from textual.widgets import Button, Input, Label, Select, Switch, Static
+
+
+from textual.screen import ModalScreen
+from textual.containers import Vertical, Horizontal, VerticalScroll
+from textual.widgets import Button, Input, Label, Select, Switch
+
+
+from textual.screen import ModalScreen
+from textual.containers import Vertical, Horizontal, VerticalScroll
+from textual.widgets import Button, Input, Label, Select, Switch
+
+
+def copy_path_to_clipboard(path_value: str | Path, app=None) -> bool:
+    """Kopiuje podaną ścieżkę do schowka systemowego (Wayland/X11) oraz Textuala."""
+    text = str(path_value)
+    if not text:
+        return False
+
+    # 1. Schowek wbudowany w Textual (jeśli aplikacja jest dostępna)
+    if app is not None and hasattr(app, "copy_to_clipboard"):
+        try:
+            app.copy_to_clipboard(text)
+        except Exception:
+            pass
+
+    # 2. Narzędzia systemowe w Linuxie (Wayland -> X11)
+    candidates = [
+        ["wl-copy"],
+        ["xclip", "-selection", "clipboard"],
+        ["xsel", "--clipboard", "--input"],
+    ]
+    for cmd in candidates:
+        if shutil.which(cmd[0]):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    input=text.encode("utf-8"),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                )
+                if proc.returncode == 0:
+                    return True
+            except Exception:
+                continue
+
+    return bool(app is not None and hasattr(app, "copy_to_clipboard"))
+
+
+class ClickablePathButton(Button):
+    """Przycisk wyświetlający ścieżkę, który po kliknięciu kopiuje ją do schowka."""
+
+    def __init__(self, path_str: str, id: str | None = None, classes: str | None = None) -> None:
+        super().__init__(label=path_str, id=id, classes=classes)
+        self.path_str = path_str
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        ok = copy_path_to_clipboard(self.path_str, app=self.app)
+        if hasattr(self.app, "notify"):
+            if ok:
+                self.app.notify(f"Copied path: {self.path_str}")
+            else:
+                self.app.notify(f"Path: {self.path_str} (install wl-copy or xclip for system clipboard)")
+
+
+class SettingsModal(ModalScreen[dict | None]):
+    """Panel ustawień Termusic otwierany przez Ctrl+S."""
+
+    DEFAULT_CSS = """
+    SettingsModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.78);
+    }
+    #settings-dialog {
+        width: 94%;
+        max-width: 118;
+        height: 90%;
+        max-height: 48;
+        border: round #4c7c59;
+        background: #050505;
+        padding: 1 2;
+    }
+    #settings-title {
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #settings-scroll {
+        height: 1fr;
+    }
+    .settings-row {
+        height: 3;
+        align: left middle;
+        margin-bottom: 1;
+    }
+    .settings-cell {
+        width: 1fr;
+        height: 3;
+        align: left middle;
+        padding-right: 2;
+    }
+    .settings-label {
+        width: 20;
+        padding-right: 1;
+    }
+    .settings-input {
+        width: 1fr;
+        min-width: 10;
+    }
+    .settings-path-row {
+        height: 3;
+        align: left middle;
+        margin-bottom: 1;
+    }
+    .settings-path-label {
+        width: 20;
+        padding-right: 1;
+    }
+    .settings-path-btn {
+        width: 1fr;
+        height: 3;
+        min-width: 20;
+        content-align: left middle;
+        border: round #4c7c59;
+        background: transparent;
+        padding: 0 1;
+    }
+    #settings-buttons {
+        height: 3;
+        margin-top: 1;
+        align: left middle;
+    }
+    #settings-spacer {
+        width: 1fr;
+    }
+    #settings-buttons Button {
+        margin-left: 1;
+    }
+    #btn-reset-settings {
+        margin-left: 0;
+        background: #8f1d1d;
+        color: #ffffff;
+        border: round #d93838;
+    }
+    #btn-reset-settings:hover {
+        background: #b32424;
+    }
+    """
+
+    def __init__(self, current_settings: dict, playlist_names: list[str] | None = None, active_border_color: str | None = None) -> None:
+        super().__init__()
+        self.current_settings = dict(DEFAULT_SETTINGS)
+        self.current_settings.update(current_settings or {})
+        names = list(dict.fromkeys(["All Songs"] + (playlist_names or [])))
+        self.playlist_choices = [(n, n) for n in names]
+        self.active_border_color = active_border_color
+
+    def on_mount(self) -> None:
+        border_col = self.active_border_color or self.current_settings.get("accent_color")
+        bg_col = self.current_settings.get("bg_color") or "#050505"
+        try:
+            dlg = self.query_one("#settings-dialog")
+            dlg.styles.background = bg_col
+            if border_col:
+                cur_style = dlg.styles.border[0] if dlg.styles.border else "round"
+                if cur_style != "none":
+                    dlg.styles.border = (cur_style, border_col)
+        except Exception:
+            pass
+
+    def compose(self):
+        s = self.current_settings
+        music_path_str = str(getattr(self.app, "music_dir", Path.home() / "Music"))
+        config_path_str = str(SETTINGS_PATH)
+
+        with Vertical(id="settings-dialog"):
+            yield Label("⚙  TERMUSIC SETTINGS (Ctrl+S)", id="settings-title")
+
+            with VerticalScroll(id="settings-scroll"):
+                with Horizontal(classes="settings-row"):
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Bg hex:", classes="settings-label")
+                        yield Input(value=str(s.get("bg_color", "#000000")), id="set-bg-color", classes="settings-input")
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Accent hex:", classes="settings-label")
+                        yield Input(value=str(s.get("accent_color", "#6f4b46")), id="set-accent-color", classes="settings-input")
+
+                with Horizontal(classes="settings-row"):
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Surprise on start:", classes="settings-label")
+                        yield Switch(value=bool(s.get("start_in_surprise_mode", False)), id="set-surprise-start")
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Auto-organize:", classes="settings-label")
+                        yield Switch(value=bool(s.get("auto_organize_on_scan", True)), id="set-auto-organize")
+
+                with Horizontal(classes="settings-row"):
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Auto-dedup tag:", classes="settings-label")
+                        yield Switch(value=bool(s.get("auto_dedup_on_tag", True)), id="set-auto-dedup")
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Borderless UI:", classes="settings-label")
+                        yield Switch(value=bool(s.get("borderless_ui", False)), id="set-borderless")
+
+                with Horizontal(classes="settings-row"):
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Default vol:", classes="settings-label")
+                        yield Input(value=str(s.get("default_volume", 80)), id="set-volume", classes="settings-input")
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Seek step (s):", classes="settings-label")
+                        yield Input(value=str(s.get("seek_step_seconds", 5)), id="set-seek-step", classes="settings-input")
+
+                with Horizontal(classes="settings-row"):
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Vol step (%):", classes="settings-label")
+                        yield Input(value=str(s.get("volume_step", 5)), id="set-vol-step", classes="settings-input")
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Deezer delay (s):", classes="settings-label")
+                        yield Input(value=str(s.get("deezer_delay_sec", 0.25)), id="set-deezer-delay", classes="settings-input")
+
+                with Horizontal(classes="settings-row"):
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Unsorted dir:", classes="settings-label")
+                        yield Input(value=str(s.get("unsorted_folder_name", "Unsorted")), id="set-unsorted-dir", classes="settings-input")
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Covers dir:", classes="settings-label")
+                        yield Input(value=str(s.get("covers_folder_name", "Covers")), id="set-covers-dir", classes="settings-input")
+
+                with Horizontal(classes="settings-row"):
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Default list:", classes="settings-label")
+                        yield Select(
+                            options=self.playlist_choices,
+                            value=str(s.get("default_playlist", "All Songs")) if any(x[1] == str(s.get("default_playlist", "All Songs")) for x in self.playlist_choices) else "All Songs",
+                            id="set-default-playlist",
+                            classes="settings-input",
+                        )
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Bottom view:", classes="settings-label")
+                        yield Select(
+                            options=[("Spectrum", "spectrum"), ("Lyrics", "lyrics")],
+                            value=str(s.get("default_bottom_view", "spectrum")),
+                            id="set-bottom-view",
+                            classes="settings-input",
+                        )
+
+                with Horizontal(classes="settings-row"):
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Key Settings:", classes="settings-label")
+                        yield Input(value=str(s.get("key_settings", "ctrl+s")), id="set-key-settings", classes="settings-input")
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Key Auto-Tag:", classes="settings-label")
+                        yield Input(value=str(s.get("key_autotag", "s")), id="set-key-autotag", classes="settings-input")
+
+                with Horizontal(classes="settings-row"):
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Key Search:", classes="settings-label")
+                        yield Input(value=str(s.get("key_search", "/")), id="set-key-search", classes="settings-input")
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Key Add/YT:", classes="settings-label")
+                        yield Input(value=str(s.get("key_add", "a")), id="set-key-add", classes="settings-input")
+
+                with Horizontal(classes="settings-row"):
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Key Delete:", classes="settings-label")
+                        yield Input(value=str(s.get("key_delete", "d")), id="set-key-delete", classes="settings-input")
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Key Lyrics/Spec:", classes="settings-label")
+                        yield Input(value=str(s.get("key_toggle_bottom", "ctrl+l")), id="set-key-toggle-bottom", classes="settings-input")
+
+                with Horizontal(classes="settings-row"):
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Key Vol -:", classes="settings-label")
+                        yield Input(value=str(s.get("key_vol_down", "{")), id="set-key-vol-down", classes="settings-input")
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Key Vol +:", classes="settings-label")
+                        yield Input(value=str(s.get("key_vol_up", "}")), id="set-key-vol-up", classes="settings-input")
+
+                with Horizontal(classes="settings-row"):
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("Key Pause:", classes="settings-label")
+                        yield Input(value=str(s.get("key_pause", "space")), id="set-key-pause", classes="settings-input")
+                    with Horizontal(classes="settings-cell"):
+                        yield Label("", classes="settings-label")
+
+                with Horizontal(classes="settings-path-row"):
+                    yield Label("Music dir:", classes="settings-path-label")
+                    yield ClickablePathButton(music_path_str, classes="settings-path-btn")
+
+                with Horizontal(classes="settings-path-row"):
+                    yield Label("Config file:", classes="settings-path-label")
+                    yield ClickablePathButton(config_path_str, classes="settings-path-btn")
+
+            with Horizontal(id="settings-buttons"):
+                yield Button("Reset Defaults", id="btn-reset-settings", variant="error")
+                yield Static("", id="settings-spacer")
+                yield Button("Cancel", id="btn-cancel-settings")
+                yield Button("Save", id="btn-save-settings", variant="primary")
+
+    def _safe_int(self, widget_id: str, fallback: int, min_v: int, max_v: int) -> int:
+        try:
+            val = int(self.query_one(f"#{widget_id}", Input).value.strip())
+            return max(min_v, min(max_v, val))
+        except Exception:
+            return fallback
+
+    def _safe_float(self, widget_id: str, fallback: float, min_v: float, max_v: float) -> float:
+        try:
+            val = float(self.query_one(f"#{widget_id}", Input).value.strip().replace(",", "."))
+            return max(min_v, min(max_v, val))
+        except Exception:
+            return fallback
+
+    def _safe_hex(self, widget_id: str, fallback: str) -> str:
+        raw = self.query_one(f"#{widget_id}", Input).value.strip()
+        if raw.startswith("#") and len(raw) in (4, 7):
+            return raw
+        return fallback
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        bid = event.button.id
+        if bid == "btn-cancel-settings":
+            self.dismiss(None)
+        elif bid == "btn-reset-settings":
+            self.dismiss(dict(DEFAULT_SETTINGS))
+        elif bid == "btn-save-settings":
+            updated = dict(self.current_settings)
+            updated["bg_color"] = self._safe_hex("set-bg-color", DEFAULT_SETTINGS["bg_color"])
+            updated["accent_color"] = self._safe_hex("set-accent-color", DEFAULT_SETTINGS["accent_color"])
+            updated["start_in_surprise_mode"] = self.query_one("#set-surprise-start", Switch).value
+            updated["auto_organize_on_scan"] = self.query_one("#set-auto-organize", Switch).value
+            updated["auto_dedup_on_tag"] = self.query_one("#set-auto-dedup", Switch).value
+            updated["borderless_ui"] = self.query_one("#set-borderless", Switch).value
+            updated["default_volume"] = self._safe_int("set-volume", DEFAULT_SETTINGS["default_volume"], 0, 200)
+            updated["seek_step_seconds"] = self._safe_int("set-seek-step", DEFAULT_SETTINGS["seek_step_seconds"], 1, 120)
+            updated["volume_step"] = self._safe_int("set-vol-step", DEFAULT_SETTINGS["volume_step"], 1, 50)
+            updated["deezer_delay_sec"] = self._safe_float("set-deezer-delay", DEFAULT_SETTINGS["deezer_delay_sec"], 0.0, 5.0)
+            updated["unsorted_folder_name"] = self.query_one("#set-unsorted-dir", Input).value.strip() or "Unsorted"
+            updated["covers_folder_name"] = self.query_one("#set-covers-dir", Input).value.strip() or "Covers"
+
+            pl_val = self.query_one("#set-default-playlist", Select).value
+            if pl_val and pl_val != Select.BLANK:
+                updated["default_playlist"] = str(pl_val)
+
+            def _key_val(wid: str, default_k: str) -> str:
+                try:
+                    v = self.query_one(f"#{wid}", Input).value.strip()
+                    return v if v else default_k
+                except Exception:
+                    return default_k
+
+            updated["key_settings"] = _key_val("set-key-settings", DEFAULT_SETTINGS["key_settings"])
+            updated["key_autotag"] = _key_val("set-key-autotag", DEFAULT_SETTINGS["key_autotag"])
+            updated["key_search"] = _key_val("set-key-search", DEFAULT_SETTINGS["key_search"])
+            updated["key_add"] = _key_val("set-key-add", DEFAULT_SETTINGS["key_add"])
+            updated["key_delete"] = _key_val("set-key-delete", DEFAULT_SETTINGS["key_delete"])
+            updated["key_toggle_bottom"] = _key_val("set-key-toggle-bottom", DEFAULT_SETTINGS["key_toggle_bottom"])
+            updated["key_vol_down"] = _key_val("set-key-vol-down", DEFAULT_SETTINGS["key_vol_down"])
+            updated["key_vol_up"] = _key_val("set-key-vol-up", DEFAULT_SETTINGS["key_vol_up"])
+            updated["key_pause"] = _key_val("set-key-pause", DEFAULT_SETTINGS["key_pause"])
+
+            bv_val = self.query_one("#set-bottom-view", Select).value
+            if bv_val and bv_val != Select.BLANK:
+                updated["default_bottom_view"] = str(bv_val)
+
+            self.dismiss(updated)
+
+
 class Termusic(App):
     CSS = f"""
     App, Screen {{ background: transparent; }}
@@ -463,6 +1202,7 @@ class Termusic(App):
     """
 
     BINDINGS = [
+        ("ctrl+s", "open_settings", "Settings"),
         Binding("q", "quit", "Quit"),
         Binding("space", "toggle_pause", "Pause/Play"),
         Binding("escape", "back_to_playlists", "Back"),
@@ -485,9 +1225,14 @@ class Termusic(App):
     ]
 
     def __init__(self):
+        self.listening_stats = load_listening_stats()
+        self._last_tick_ts: float | None = None
+        self._last_tick_pos: float | None = None
+        self._stats_save_accum: float = 0.0
         super().__init__()
         self.music_dir = Path.home() / "Music"
         self.playlists = {}
+        self.user_playlists: list[str] = []
         self.active_playlist = None
         self.current_song_index = -1
         self.active_song_name = "music"
@@ -545,15 +1290,16 @@ class Termusic(App):
     def scan_music(self) -> None:
         if not self.music_dir.exists():
             self.music_dir.mkdir(parents=True, exist_ok=True)
+        organize_music_and_lrc_files(self.music_dir)
             
         grouped = {}
         all_tracks = []
 
         for path in sorted(self.music_dir.iterdir()):
-            if path.is_dir() and not any(x.suffix.lower() in {".mp3", ".flac"} for x in path.glob("*")):
+            if path.is_dir() and not any(x.suffix.lower() in {".mp3", ".flac", ".wma", ".ogg", ".opus", ".m4a", ".aac", ".wav"} for x in path.glob("*")):
                 grouped[path.name] = []
 
-        for mp3_path in sorted(x for x in self.music_dir.rglob("*") if x.suffix.lower() in {".mp3", ".flac"}):
+        for mp3_path in sorted(x for x in self.music_dir.rglob("*") if x.suffix.lower() in {".mp3", ".flac", ".wma", ".ogg", ".opus", ".m4a", ".aac", ".wav"}):
             tags = read_audio_tags(mp3_path)
             album = tags["album"]
             artist = tags["artist"]
@@ -589,6 +1335,10 @@ class Termusic(App):
             ordered_playlists[ALL_SONGS_PLAYLIST] = sorted(all_tracks, key=lambda x: x["display"].lower())
         ordered_playlists.update(sorted_albums)
         self.playlists = ordered_playlists
+        for _u_name in getattr(self, "user_playlists", []):
+            if _u_name and _u_name not in self.playlists:
+                self.playlists[_u_name] = grouped.get(_u_name, [])
+        self.playlists = _order_playlists_user_first(self.playlists, getattr(self, 'user_playlists', []))
 
     def action_search_albums(self) -> None:
         """Otwiera wyszukiwarkę albumów po nazwie albumu lub po utworze."""
@@ -648,7 +1398,116 @@ class Termusic(App):
             yield Label("00:00 ──────────────────────────────────────── 00:00", id="custom-progress-bar")
         yield Footer()
 
+    def apply_settings(self, settings: dict | None = None, apply_startup_actions: bool = False) -> None:
+        if not hasattr(self, "settings"):
+            self.settings = load_termusic_settings()
+        if settings is not None:
+            self.settings = dict(DEFAULT_SETTINGS)
+            self.settings.update(settings)
+            save_termusic_settings(self.settings)
+
+        bg = self.settings.get("bg_color", "#000000")
+        accent = self.settings.get("accent_color", "#6f4b46")
+        borderless = bool(self.settings.get("borderless_ui", False))
+        valid_borders = {"ascii", "blank", "dashed", "double", "heavy", "hidden", "inner", "outer", "round", "solid", "tall", "wide"}
+
+        try:
+            self.styles.background = bg
+            for widget in self.query("*"):
+                if widget.__class__.__name__ in {"FooterKey", "Footer", "Keyline", "Button", "Input", "Select", "Switch"}:
+                    continue
+                try:
+                    if borderless:
+                        b = getattr(widget.styles, "border", None)
+                        has_b = bool(b and len(b) >= 1 and b[0] and b[0] != "none")
+                        if has_b or widget.id in {"settings-dialog"}:
+                            widget.styles.border = "none"
+                    else:
+                        b = getattr(widget.styles, "border", None)
+                        b_type = b[0] if b and len(b) >= 1 else ""
+                        if b_type in valid_borders and b_type != "hidden":
+                            widget.styles.border = (b_type, accent)
+                        elif widget.id == "settings-dialog":
+                            widget.styles.border = ("round", accent)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        try:
+            from textual.binding import Binding
+
+            action_map = {
+                "key_settings": "open_settings",
+                "key_autotag": "autotag_library",
+                "key_search": "search_albums",
+                "key_add": "add_track",
+                "key_delete": "delete_item",
+                "key_toggle_bottom": "toggle_bottom_view",
+                "key_vol_down": "volume_down",
+                "key_vol_up": "volume_up",
+                "key_pause": "toggle_play",
+            }
+            existing_actions = {b.action for b in self._bindings.bindings.values()}
+            new_bindings = []
+            for b in self._bindings.bindings.values():
+                if b.action not in action_map.values():
+                    new_bindings.append(b)
+            for opt_key, act_name in action_map.items():
+                if act_name in existing_actions:
+                    k_str = str(self.settings.get(opt_key, DEFAULT_SETTINGS.get(opt_key, ""))).strip()
+                    if k_str:
+                        new_bindings.append(Binding(k_str, act_name, act_name.replace("_", " ").title(), show=False))
+            self._bindings.bindings.clear()
+            for nb in new_bindings:
+                self._bindings.bindings[(nb.key, nb.action)] = nb
+            if hasattr(self, "refresh_bindings"):
+                self.refresh_bindings()
+        except Exception:
+            pass
+
+        if apply_startup_actions:
+            try:
+                vol = int(self.settings.get("default_volume", 80))
+                if hasattr(self, "player") and hasattr(self.player, "volume"):
+                    self.player.volume = min(vol, 100)
+                self.volume_boost = max(0, vol - 100) if vol > 100 else 0
+            except Exception:
+                pass
+
+            if bool(self.settings.get("start_in_surprise_mode", False)):
+                for attr_fn in ("action_surprise", "action_random_mode", "toggle_surprise_mode"):
+                    if hasattr(self, attr_fn):
+                        try:
+                            getattr(self, attr_fn)()
+                        except Exception:
+                            pass
+                        break
+
+    def action_open_settings(self) -> None:
+        """Otwiera panel ustawień po wciśnięciu Ctrl+S."""
+        current = getattr(self, "settings", None) or load_termusic_settings()
+        pl_names = list(self.playlists.keys()) if hasattr(self, "playlists") and isinstance(self.playlists, dict) else []
+
+        def _on_closed(result: dict | None) -> None:
+            if result is not None:
+                self.apply_settings(result, apply_startup_actions=False)
+                if hasattr(self, "notify"):
+                    self.notify("Settings saved")
+
+        active_col = None
+        try:
+            for w in self.query("*"):
+                b = getattr(w.styles, "border", None)
+                if b and len(b) >= 2 and b[1]:
+                    active_col = str(b[1])
+                    break
+        except Exception:
+            pass
+        self.push_screen(SettingsModal(current, pl_names, active_border_color=active_col), callback=_on_closed)
+
     def on_mount(self) -> None:
+        self.apply_settings(apply_startup_actions=True)
         self.refresh_playlists_ui()
         self.query_one("#playlist-list").focus()
         self.set_interval(0.04, self.update_playback_and_visualizer)
@@ -758,7 +1617,7 @@ class Termusic(App):
         self.query_one("#now-playing", Label).update("🔍 Scanning library with Deezer API...")
         
         def tagger_worker():
-            all_mp3s = [x for x in self.music_dir.rglob("*") if x.suffix.lower() in {".mp3", ".flac"}]
+            all_mp3s = [x for x in self.music_dir.rglob("*") if x.suffix.lower() in {".mp3", ".flac", ".wma", ".ogg", ".opus", ".m4a", ".aac", ".wav"}]
             to_tag = []
             for p in all_mp3s:
                 tags = read_audio_tags(p)
@@ -766,6 +1625,11 @@ class Termusic(App):
                     to_tag.append(p)
             
             if not to_tag:
+                all_audio_files = [x for x in self.music_dir.rglob("*") if x.suffix.lower() in {".mp3", ".flac", ".wma", ".ogg", ".opus", ".m4a", ".aac", ".wav"}]
+                removed_dups = remove_duplicate_audio_files(all_audio_files)
+                if removed_dups > 0:
+                    removed_dups = remove_duplicate_audio_files([x for x in self.music_dir.rglob("*") if x.suffix.lower() in {".mp3", ".flac", ".wma", ".ogg", ".opus", ".m4a", ".aac", ".wav"}])
+                    self.call_from_thread(self.notify, f"Removed {removed_dups} duplicate track(s)")
                 self.call_from_thread(self.on_tagging_finished, 0, 0)
                 return
                 
@@ -785,6 +1649,13 @@ class Termusic(App):
             self.call_from_thread(self.on_tagging_finished, tagged_count, total)
             
         self.run_worker(tagger_worker, thread=True)
+        all_audio = [x for x in self.music_dir.rglob("*") if x.suffix.lower() in {".mp3", ".flac", ".wma", ".ogg", ".opus", ".m4a", ".aac", ".wav"}]
+        removed_dups = remove_duplicate_audio_files(all_audio)
+        if removed_dups > 0:
+            self.scan_music()
+            if hasattr(self, "_refresh_ui_after_scan"):
+                self._refresh_ui_after_scan()
+            self.notify(f"Removed {removed_dups} duplicate track(s)")
 
     def update_status_text(self, text: str) -> None:
         self.query_one("#now-playing", Label).update(text)
@@ -795,13 +1666,14 @@ class Termusic(App):
         if self.active_playlist and self.active_playlist in self.playlists:
             self.load_songs_to_ui(self.active_playlist)
         else:
+            removed_dups = remove_duplicate_audio_files([x for x in self.music_dir.rglob("*") if x.suffix.lower() in {".mp3", ".flac", ".wma", ".ogg", ".opus", ".m4a", ".aac", ".wav"}])
             self.query_one("#song-list", ListView).clear()
         self.update_active_highlight()
         
         if total == 0:
             self.query_one("#now-playing", Label).update("✅ All tracks are already tagged!")
         else:
-            self.query_one("#now-playing", Label).update(f"✅ Auto-tagged {tagged_count}/{total} tracks via Deezer!")
+            self.query_one("#now-playing", Label).update(f"✅ Auto-tagged {tagged_count} (removed {removed_dups} duplicates)/{total} tracks via Deezer!")
 
     def cava_listener_worker(self) -> None:
         bars_count = 200 
@@ -991,9 +1863,18 @@ ascii_max_range = 1000
 
     def play_song(self, song_info: dict, index: int = -1) -> None:
         song_path = song_info["path"]
-        self.playback.load_file(str(song_path))
-        self.apply_volume_with_boost()
-        self.playback.play()
+        try:
+            self.playback.load_file(str(song_path))
+            self.apply_volume_with_boost()
+            self.playback.play()
+        except Exception as err:
+            if hasattr(self, "notify"):
+                self.notify(f"Cannot play {Path(song_path).name}: {err}", severity="warning")
+            if hasattr(self, "action_next_song"):
+                try:
+                    self.call_later(self.action_next_song)
+                except Exception:
+                    pass
         
         self.active_song_path = song_path
         album_key = song_info.get("album") or self.active_playlist
@@ -1087,6 +1968,28 @@ ascii_max_range = 1000
         return f"{m:02d}:{s:02d}"
 
     def update_playback_and_visualizer(self) -> None:
+        try:
+            import time as _time
+            now_ts = _time.monotonic()
+            is_playing = bool(getattr(self, "playback", None) and getattr(self.playback, "active", False) and getattr(self.playback, "playing", False))
+            curr_p = float(getattr(self.playback, "curr_pos", 0.0) or 0.0) if is_playing else 0.0
+            if is_playing and self._last_tick_ts is not None and self._last_tick_pos is not None:
+                dt_wall = max(0.0, min(2.0, now_ts - self._last_tick_ts))
+                dp_song = curr_p - self._last_tick_pos
+                if 0.0 < dp_song <= 2.5 and dt_wall > 0.0:
+                    delta_s = min(dt_wall, dp_song)
+                    yr_key = str(_dt.now().year)
+                    if not hasattr(self, "listening_stats") or not isinstance(self.listening_stats, dict):
+                        self.listening_stats = load_listening_stats()
+                    self.listening_stats[yr_key] = float(self.listening_stats.get(yr_key, 0.0)) + delta_s
+                    self._stats_save_accum = getattr(self, "_stats_save_accum", 0.0) + delta_s
+                    if self._stats_save_accum >= 10.0:
+                        save_listening_stats(self.listening_stats)
+                        self._stats_save_accum = 0.0
+            self._last_tick_ts = now_ts if is_playing else None
+            self._last_tick_pos = curr_p if is_playing else None
+        except Exception:
+            pass
         if self.playback.active and self.playback.playing and self.playback.duration > 0:
             if self.playback.curr_pos >= self.playback.duration - 0.2:
                 self.action_next_song()
@@ -1391,6 +2294,7 @@ ascii_max_range = 1000
         self.query_one("#playlist-list").focus()
 
     def on_unmount(self) -> None:
+        save_listening_stats(getattr(self, 'listening_stats', {}))
         self.playback.stop()
         if self.cava_process:
             self.cava_process.terminate()
